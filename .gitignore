@@ -4,3 +4,6 @@ tau-validator/
 node_modules/
 *.log
 .watch_state/
+watch_kings.sh
+run*.log
+run*.sh
