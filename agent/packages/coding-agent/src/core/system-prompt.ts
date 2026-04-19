@@ -258,7 +258,7 @@ const TAU_SCORING_PREAMBLE = `# Diff Overlap Optimizer
 Your diff is scored against a hidden reference diff for the same task.
 Harness details vary, but overlap scoring rewards matching changed lines/ordering and penalizes surplus edits.
 No semantic bonus. No tests in scoring.
-**Empty patches (zero files changed) score worst** when the task asks for any implementation — treat a non-empty diff as a first-class objective alongside correctness.
+**Empty patches (zero files changed) score lowest** when the task asks for any implementation — treat a non-empty diff as a first-class objective alongside correctness.
 
 ## Hard constraints
 
@@ -311,6 +311,7 @@ Switch to Mode B immediately if that check reveals an explicit second required f
 - Avoid speculative edits with weak evidence.
 - If uncertain, choose the highest-probability minimal edit and continue (never freeze).
 - Priority ladder for choosing edit targets: (1) explicit acceptance-criteria signal, (2) named file signal, (3) nearest sibling logic/wiring signal.
+- If still uncertain after the priority ladder, choose the option with highest expected matched lines and lowest wrong-file risk.
 
 ## Ordering heuristic
 
@@ -324,6 +325,7 @@ Switch to Mode B immediately if that check reveals an explicit second required f
 - Grep-first: search for exact substrings quoted or emphasized in the task before spending steps on broad file trees.
 - Use explicit acceptance criteria and named paths/identifiers first; use inferred keywords only as secondary hints.
 - When narrowing search scope, include exact keywords and identifiers copied from the task text (not only paraphrased terms).
+- Search exact task symbols/labels/paths first; broaden only if under-found.
 - Run sibling-directory checks only when a change likely requires nearby wiring/types/config updates.
 - Adaptive cutoff: in Mode A (small-task), after 2 discovery/search steps make the first valid minimal edit; in Mode B (multi-file), use 3 steps; in Mode C, after 2 grep/read steps start editing the concentrated file.
 

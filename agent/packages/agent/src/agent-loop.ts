@@ -166,6 +166,15 @@ async function runLoop(
 
 	let upstreamRetries = 0;
 	const UPSTREAM_RETRY_LIMIT = 100;
+	let consecutiveCleanUpstreamRetries = 0;
+	// CLEAN_RETRY_LIMIT controls how many times we retry a failed LLM call with
+	// IDENTICAL context (popping the failed empty message + brief backoff) before
+	// falling back to v9c's nudge approach (push a "transient failure" user msg
+	// that CHANGES the context — important for deterministic error triggers).
+	// Empirical finding: too many clean retries (4) delays the context-change
+	// recovery, causing 27% win rate vs v9c. One clean retry handles truly
+	// transient errors, then we get to the nudge fast for deterministic ones.
+	const CLEAN_RETRY_LIMIT = 1;
 
 	const editFailMap = new Map<string, number>();
 	const failNotified = new Set<string>();
@@ -449,6 +458,29 @@ async function runLoop(
 				if (upstreamRetries < UPSTREAM_RETRY_LIMIT) {
 					upstreamRetries++;
 					await emit({ type: "turn_end", message, toolResults: [] });
+					// CLEAN RETRY: For the first few errors in a row, retry the SAME context
+					// (without polluting it with the failed empty message or a nudge). Gemini's
+					// temperature gives a fresh roll on the next call → most transient errors
+					// recover. Only after several clean retries fail do we fall back to the nudge.
+					if (consecutiveCleanUpstreamRetries < CLEAN_RETRY_LIMIT) {
+						consecutiveCleanUpstreamRetries++;
+						// Pop the failed empty assistant message so it doesn't pollute context
+						if (newMessages.length > 0 && newMessages[newMessages.length - 1] === message) {
+							newMessages.pop();
+						}
+						// Backoff with jitter
+						const backoffMs = Math.min(250 * 2 ** (consecutiveCleanUpstreamRetries - 1), 2000) + Math.floor(Math.random() * 200);
+						await new Promise((r) => setTimeout(r, backoffMs));
+						// CRITICAL: keep inner loop alive so we actually retry. Setting
+						// hasMoreToolCalls = false WITHOUT pushing a pendingMessage causes
+						// the inner while-loop condition to fail → outer loop hits `break`
+						// → agent_end fires immediately. We want to re-enter the loop and
+						// call streamAssistantResponse again with the cleaned context.
+						hasMoreToolCalls = true;
+						continue;
+					}
+					// Clean-retry budget exhausted: fall back to existing nudge behavior
+					consecutiveCleanUpstreamRetries = 0;
 					pendingMessages.push({
 						role: "user",
 						content: [
@@ -466,6 +498,8 @@ async function runLoop(
 				await emit({ type: "agent_end", messages: newMessages });
 				return;
 			}
+			// Reset clean-retry counter on any non-error response
+			consecutiveCleanUpstreamRetries = 0;
 
 			const toolCalls = message.content.filter((c) => c.type === "toolCall");
 			// Gemini sometimes hallucinates "EditEdits" or "editEdits" instead of "edit"

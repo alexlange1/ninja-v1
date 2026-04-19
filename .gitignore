@@ -1,5 +1,20 @@
-node_modules
-dist
 .env
+.env.*
+tau-validator/
+node_modules/
 *.log
-.DS_Store
+*.results
+.watch_state/
+assets/
+agent-tools/
+
+# bench artifacts
+bench.py
+aggregate.py
+pregen.sh
+quick_test.sh
+run_bench.sh
+run_bench_v2.sh
+stable_bench.sh
+watch_kings.sh
+stable-bench-*
