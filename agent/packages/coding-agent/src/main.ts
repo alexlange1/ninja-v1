@@ -680,6 +680,14 @@ function applySolverModeDefaults(parsed: Args): void {
 	if (!parsed.themes && !parsed.noThemes) {
 		parsed.noThemes = true;
 	}
+	// Variant D: lower output variance. Baseline is scored against; a single
+	// sample that lands on the modal answer beats a high-variance sample.
+	if (process.env.PI_EDIT_DISALLOW_FUZZY === undefined) {
+		process.env.PI_EDIT_DISALLOW_FUZZY = "1";
+	}
+	if (process.env.PI_STREAM_TEMPERATURE === undefined) {
+		process.env.PI_STREAM_TEMPERATURE = "0";
+	}
 }
 
 export async function main(args: string[]) {
