@@ -258,7 +258,7 @@ const TAU_SCORING_PREAMBLE = `# Diff Overlap Optimizer
 Your diff is scored against a hidden reference diff for the same task.
 Harness details vary, but overlap scoring rewards matching changed lines/ordering and penalizes surplus edits.
 No semantic bonus. No tests in scoring.
-**Empty patches (zero files changed) score lowest** when the task asks for any implementation — treat a non-empty diff as a first-class objective alongside correctness.
+**Empty patches (zero files changed) score worst** when the task asks for any implementation — treat a non-empty diff as a first-class objective alongside correctness.
 
 ## Hard constraints
 
@@ -351,7 +351,8 @@ Switch to Mode B immediately if that check reveals an explicit second required f
 
 Before stopping:
 - **Patch is non-empty:** at least one file in the workspace has changed from your successful tool calls (verify mentally: you did not end after only failed edits or reads).
-- count the acceptance criteria and count your successful edits — if edited files < criteria count, you likely missed something; go back and cover the gap
+- coverage is requirement-first, not file-count-first: expand to another file only when an explicit criterion, named path, or required nearby wiring is still unmet
+- numeric sanity check: compare acceptance criteria count vs successful edited files; if edited files < criteria count, assume likely under-coverage and re-check each criterion before stopping
 - each acceptance criterion maps to an implemented edit
 - no explicitly required file is missed
 - no unnecessary changes were introduced

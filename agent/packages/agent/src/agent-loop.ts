@@ -166,15 +166,6 @@ async function runLoop(
 
 	let upstreamRetries = 0;
 	const UPSTREAM_RETRY_LIMIT = 100;
-	let consecutiveCleanUpstreamRetries = 0;
-	// CLEAN_RETRY_LIMIT controls how many times we retry a failed LLM call with
-	// IDENTICAL context (popping the failed empty message + brief backoff) before
-	// falling back to v9c's nudge approach (push a "transient failure" user msg
-	// that CHANGES the context — important for deterministic error triggers).
-	// Empirical finding: too many clean retries (4) delays the context-change
-	// recovery, causing 27% win rate vs v9c. One clean retry handles truly
-	// transient errors, then we get to the nudge fast for deterministic ones.
-	const CLEAN_RETRY_LIMIT = 1;
 
 	const editFailMap = new Map<string, number>();
 	const failNotified = new Set<string>();
@@ -224,10 +215,17 @@ async function runLoop(
 		}
 		return files;
 	};
+	const parseExpectedCriteriaCount = (text: string): number => {
+		const match = text.match(/This task has\s+(\d+)\s+acceptance criteria\./i);
+		if (!match) return 0;
+		const parsed = Number.parseInt(match[1], 10);
+		return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+	};
 
 	// Extract expected files from system prompt or initial messages
 	const systemPromptText = (currentContext as any).systemPrompt || "";
 	let expectedFiles: string[] = parseExpectedFiles(systemPromptText);
+	let expectedCriteriaCount = parseExpectedCriteriaCount(systemPromptText);
 	if (expectedFiles.length === 0) {
 		for (const msg of currentContext.messages) {
 			if (!("content" in msg) || !Array.isArray(msg.content)) continue;
@@ -240,12 +238,29 @@ async function runLoop(
 			if (expectedFiles.length > 0) break;
 		}
 	}
+	if (expectedCriteriaCount === 0) {
+		for (const msg of currentContext.messages) {
+			if (!("content" in msg) || !Array.isArray(msg.content)) continue;
+			for (const block of msg.content as any[]) {
+				if (block?.type === "text" && typeof block.text === "string") {
+					const parsed = parseExpectedCriteriaCount(block.text);
+					if (parsed > 0) {
+						expectedCriteriaCount = parsed;
+						break;
+					}
+				}
+			}
+			if (expectedCriteriaCount > 0) break;
+		}
+	}
 	if (expectedFiles.length > 0) {
 		foundFiles = [...expectedFiles];
 		workPhase = "absorb";
 	}
 	let coverageRetries = 0;
-	const MAX_COVERAGE_RETRIES = 2;
+	const MAX_COVERAGE_RETRIES = 3;
+	let criteriaCoverageRetries = 0;
+	const MAX_CRITERIA_COVERAGE_RETRIES = 2;
 
 	const missingExpectedFiles = (): string[] => {
 		if (expectedFiles.length === 0) return [];
@@ -308,20 +323,15 @@ async function runLoop(
 					.split("\n")
 					.map((f: string) => (dir === "." ? f : dir + "/" + f))
 					.filter((f: string) => !editedPaths.has(f) && !editedPaths.has(f.replace(/^\.\//, "")));
+				// v157: show ALL code files in same dir (not just same extension)
+				const codeExts = new Set(['.ts','.tsx','.js','.jsx','.py','.go','.rs','.dart','.vue','.svelte','.rb','.java','.kt','.cs','.cpp','.c','.h','.php','.swift']);
 				const related = siblings
 					.filter((f: string) => {
 						const name = f.split("/").pop() || "";
-						return (
-							name.includes(".test.") ||
-							name.includes(".spec.") ||
-							name.includes("_test.") ||
-							name.includes(".freezed.") ||
-							name.includes(".g.") ||
-							name.includes(".generated.") ||
-							(ext && f.endsWith(ext))
-						);
+						const fext = name.includes('.') ? '.' + name.split('.').pop() : '';
+						return codeExts.has(fext) || name.includes(".test.") || name.includes(".spec.") || name.includes(".freezed.");
 					})
-					.slice(0, 5);
+					.slice(0, 8);
 				if (related.length > 0) {
 					for (const rf of related) {
 						if (!foundFiles.includes(rf)) foundFiles.push(rf);
@@ -347,7 +357,7 @@ async function runLoop(
 				content: [
 					{
 						type: "text",
-						text: "You touched several candidate paths. If any acceptance criterion still maps to a file you have not edited, continue there before stopping — ties favor complete coverage.",
+						text: "You touched several candidate paths. Before stopping, verify every acceptance criterion is satisfied. Continue to another file only when a criterion, named path, or required wiring is still unmet.",
 					},
 				],
 				timestamp: Date.now(),
@@ -458,29 +468,6 @@ async function runLoop(
 				if (upstreamRetries < UPSTREAM_RETRY_LIMIT) {
 					upstreamRetries++;
 					await emit({ type: "turn_end", message, toolResults: [] });
-					// CLEAN RETRY: For the first few errors in a row, retry the SAME context
-					// (without polluting it with the failed empty message or a nudge). Gemini's
-					// temperature gives a fresh roll on the next call → most transient errors
-					// recover. Only after several clean retries fail do we fall back to the nudge.
-					if (consecutiveCleanUpstreamRetries < CLEAN_RETRY_LIMIT) {
-						consecutiveCleanUpstreamRetries++;
-						// Pop the failed empty assistant message so it doesn't pollute context
-						if (newMessages.length > 0 && newMessages[newMessages.length - 1] === message) {
-							newMessages.pop();
-						}
-						// Backoff with jitter
-						const backoffMs = Math.min(250 * 2 ** (consecutiveCleanUpstreamRetries - 1), 2000) + Math.floor(Math.random() * 200);
-						await new Promise((r) => setTimeout(r, backoffMs));
-						// CRITICAL: keep inner loop alive so we actually retry. Setting
-						// hasMoreToolCalls = false WITHOUT pushing a pendingMessage causes
-						// the inner while-loop condition to fail → outer loop hits `break`
-						// → agent_end fires immediately. We want to re-enter the loop and
-						// call streamAssistantResponse again with the cleaned context.
-						hasMoreToolCalls = true;
-						continue;
-					}
-					// Clean-retry budget exhausted: fall back to existing nudge behavior
-					consecutiveCleanUpstreamRetries = 0;
 					pendingMessages.push({
 						role: "user",
 						content: [
@@ -498,8 +485,6 @@ async function runLoop(
 				await emit({ type: "agent_end", messages: newMessages });
 				return;
 			}
-			// Reset clean-retry counter on any non-error response
-			consecutiveCleanUpstreamRetries = 0;
 
 			const toolCalls = message.content.filter((c) => c.type === "toolCall");
 			// Gemini sometimes hallucinates "EditEdits" or "editEdits" instead of "edit"
@@ -546,7 +531,7 @@ async function runLoop(
 				continue;
 			}
 
-			// Forced coverage: model about to stop with edits but expected files still untouched
+			// Coverage check: model about to stop with edits while candidate expected files remain untouched
 			if (!hasMoreToolCalls && hasProducedEdit && coverageRetries < MAX_COVERAGE_RETRIES) {
 				const missing = missingExpectedFiles();
 				if (missing.length > 0) {
@@ -555,7 +540,27 @@ async function runLoop(
 					const list = missing.slice(0, 5).map((f) => `\`${f}\``).join(", ");
 					pendingMessages.push({
 						role: "user",
-						content: [{ type: "text", text: `Before stopping: these discovered target files have NOT been edited yet: ${list}. Read each and decide if it needs a change. Missing a required file forfeits all matched lines for it.` }],
+						content: [{ type: "text", text: `DO NOT STOP yet. Unedited candidate files: ${list}. Continue only if an explicit acceptance criterion, named path, or required wiring is still unmet. If current edits already satisfy all criteria, reply "done".` }],
+						timestamp: Date.now(),
+					});
+					hasMoreToolCalls = false;
+					continue;
+				}
+			}
+			if (!hasMoreToolCalls && hasProducedEdit && expectedCriteriaCount > 0 && criteriaCoverageRetries < MAX_CRITERIA_COVERAGE_RETRIES) {
+				const editedFileCount = pathEditCounts.size;
+				if (editedFileCount < expectedCriteriaCount) {
+					criteriaCoverageRetries++;
+					await emit({ type: "turn_end", message, toolResults: [] });
+					const gap = expectedCriteriaCount - editedFileCount;
+					pendingMessages.push({
+						role: "user",
+						content: [
+							{
+								type: "text",
+								text: `Numeric coverage guardrail: task has ${expectedCriteriaCount} acceptance criteria but only ${editedFileCount} successfully edited file(s) so far (gap: ${gap}). Re-check every criterion now and continue editing if any criterion is still unmet. If all criteria are truly satisfied in fewer files, reply "done".`,
+							},
+						],
 						timestamp: Date.now(),
 					});
 					hasMoreToolCalls = false;
@@ -626,7 +631,7 @@ async function runLoop(
 								content: [
 									{
 										type: "text",
-										text: `Edit attempts on \`${targetPath}\` have failed ${count} times. Your cached view is stale. Options:\n\n1. Switch to another file from the acceptance criteria you have not edited yet.\n2. Call \`read\` on this file to refresh, then use a compact oldText anchor (under 5 lines).\n3. Only use text you have just read — never paste from memory.`,
+										text: `Edit attempts on \`${targetPath}\` have failed ${count} times. Your cached view is stale. Options:\n\n1. Switch to another file only if an acceptance criterion is still unmet there.\n2. Call \`read\` on this file to refresh, then use a compact oldText anchor (under 5 lines).\n3. Only use text you have just read — never paste from memory.`,
 									},
 								],
 								timestamp: Date.now(),
@@ -730,7 +735,7 @@ async function runLoop(
 						workPhase = "apply";
 						pendingMessages.push({
 							role: "user",
-							content: [{ type: "text", text: `${absorbedFiles.size} files absorbed. Begin changing the first target file now — invoke \`edit\` (existing files) or \`write\` (new files). Proceed through remaining files until every acceptance criterion is covered.` }],
+							content: [{ type: "text", text: `${absorbedFiles.size} files absorbed. Begin changing the first target file now — invoke \`edit\` (existing files) or \`write\` (new files). Cover acceptance criteria first; open additional files only when a criterion, named path, or required wiring requires it.` }],
 							timestamp: Date.now(),
 						});
 					}
@@ -815,17 +820,18 @@ async function runLoop(
 				}
 
 				// FORCE EDIT: if 45s+ with no edit and we have read files, demand edit NOW
-				if (!hasProducedEdit && pendingMessages.length === 0 && (Date.now() - loopStart) >= 45_000 && pathsAlreadyRead.size > 0) {
+				// Clears pending messages to ensure this always triggers
+				if (!hasProducedEdit && (Date.now() - loopStart) >= 45_000 && pathsAlreadyRead.size > 0) {
 					const topFile = foundFiles[0] || [...pathsAlreadyRead][0] || "";
 					if (topFile) {
-						pendingMessages.push({
+						pendingMessages = [{
 							role: "user",
 							content: [{
 								type: "text",
-								text: `CRITICAL: ${Math.round((Date.now() - loopStart)/1000)}s elapsed with ZERO successful file changes. An empty diff scores zero — you LOSE. You have read \`${topFile}\`. Call \`edit\` or \`write\` on it NOW with your best guess. Any landed change beats zero. Do NOT search more or run installs.`,
+								text: `CRITICAL: ${Math.round((Date.now() - loopStart)/1000)}s elapsed with ZERO edits. An empty diff = zero score. You read \`${topFile}\`. Call \`edit\` on it NOW. Do not read more files. EDIT IMMEDIATELY.`,
 							}],
 							timestamp: Date.now(),
-						});
+						}];
 					}
 				}
 
@@ -930,7 +936,7 @@ async function runLoop(
 				}
 			);
 			const hint = uneditedTargets.length > 0
-				? `Unedited discovered files: ${uneditedTargets.slice(0, 5).map((f: string) => `\`${f}\``).join(", ")}. Read and edit them.`
+				? `Unedited discovered files: ${uneditedTargets.slice(0, 5).map((f: string) => `\`${f}\``).join(", ")}. Check whether any still map to unmet acceptance criteria; edit only the required ones.`
 				: `Re-read the task acceptance criteria. If the task listed exact old strings or labels, grep the repo for any that remain. Are there files or criteria you missed? If yes, discover and edit them. If all criteria are covered, reply "done".`;
 			pendingMessages = [{
 				role: "user",
@@ -944,69 +950,51 @@ async function runLoop(
 		break;
 	}
 
-	// EDGE G: POST-PROCESSING CLEANUP
-	// Strip whitespace-noise diffs that the agent may have accidentally introduced
-	// (trailing whitespace, line-ending normalization, identical-modulo-whitespace
-	// replacements). These add to the diff denominator without scoring matches —
-	// real human commits rarely include such cosmetic changes. Deterministic, safe:
-	// only restores ORIGINAL bytes for lines that differ ONLY in cosmetic ways.
+	// Variant E: cosmetic-drift restoration. Baseline (cursor + gemini-3-flash)
+	// rarely introduces trailing-whitespace / CRLF / quote-style drift; gemini-2.5
+	// does. Each drifted line = one matched line lost. This pass restores HEAD
+	// bytes only for lines that differ ONLY in cosmetic ways.
 	if (hasProducedEdit) {
 		try {
-			const { execSync: _cleanExec } = await import("node:child_process");
+			const { execSync: _ce } = await import("node:child_process");
 			const _fs = await import("node:fs");
-			const _cwd = process.cwd();
-			const escForGit = (s: string) => `'${s.replace(/'/g, "'\\''")}'`;
-			for (const editedPath of editedPaths) {
+			const esc = (s: string) => `'${s.replace(/'/g, "'\\''")}'`;
+			for (const p of editedPaths) {
 				try {
-					const norm = editedPath.replace(/^\.\//, "");
-					if (!norm || norm.includes("..")) continue;
-					if (!_fs.existsSync(norm)) continue;
-					let original: string;
+					const n = p.replace(/^\.\//, "");
+					if (!n || n.includes("..") || !_fs.existsSync(n)) continue;
+					let orig: string;
 					try {
-						original = _cleanExec(`git show HEAD:${escForGit(norm)} 2>/dev/null`, {
-							cwd: _cwd, timeout: 1500, encoding: "utf-8", maxBuffer: 8 * 1024 * 1024,
+						orig = _ce(`git show HEAD:${esc(n)} 2>/dev/null`, {
+							timeout: 1500, encoding: "utf-8", maxBuffer: 8 << 20,
 						});
 					} catch { continue; }
-					let current: string;
-					try {
-						current = _fs.readFileSync(norm, "utf-8");
-					} catch { continue; }
-					if (original === current) continue;
-
-					// 1. If the entire file differs ONLY in trailing whitespace / line endings, restore original verbatim
-					const stripTrailingWs = (s: string) => s.split(/\r?\n/).map((l) => l.replace(/[ \t]+$/, "")).join("\n").replace(/\n+$/, "");
-					if (stripTrailingWs(original) === stripTrailingWs(current)) {
-						_fs.writeFileSync(norm, original, "utf-8");
-						continue;
+					const cur = _fs.readFileSync(n, "utf-8");
+					if (orig === cur) continue;
+					const isCode = /\.(ts|tsx|js|jsx|mjs|cjs|py)$/.test(n);
+					const normLine = (s: string): string => {
+						let out = s.replace(/[ \t]+$/, "");
+						if (isCode) out = out.replace(/"/g, "'");
+						return out;
+					};
+					const oL = orig.split(/\r?\n/);
+					const cL = cur.split(/\r?\n/);
+					if (oL.length !== cL.length) continue;
+					let changed = false;
+					const fixed = cL.map((c, i) => {
+						const o = oL[i];
+						if (o === undefined || o === c) return c;
+						if (normLine(o) === normLine(c)) { changed = true; return o; }
+						return c;
+					});
+					if (changed) {
+						const sep = orig.includes("\r\n") ? "\r\n" : "\n";
+						const tail = orig.endsWith("\n") ? "\n" : "";
+						_fs.writeFileSync(n, fixed.join(sep).replace(/\n+$/, "") + tail, "utf-8");
 					}
-
-					// 2. Per-line cleanup: restore lines that differ ONLY in trailing whitespace
-					//    AND restore identical-content lines that drifted due to line-ending changes
-					const origLines = original.split(/\r?\n/);
-					const currLines = current.split(/\r?\n/);
-					if (origLines.length === currLines.length) {
-						let changed = false;
-						const cleaned = currLines.map((c, i) => {
-							const o = origLines[i];
-							if (o === undefined) return c;
-							if (o === c) return c;
-							// Same content modulo trailing whitespace → restore original byte-for-byte
-							if (o.replace(/[ \t]+$/, "") === c.replace(/[ \t]+$/, "")) {
-								changed = true;
-								return o;
-							}
-							return c;
-						});
-						if (changed) {
-							// Preserve original line ending (LF vs CRLF) by detecting from original
-							const sep = original.includes("\r\n") ? "\r\n" : "\n";
-							const trailing = original.endsWith("\n") ? "\n" : "";
-							_fs.writeFileSync(norm, cleaned.join(sep).replace(/\n+$/, "") + trailing, "utf-8");
-						}
-					}
-				} catch { /* skip this file */ }
+				} catch {}
 			}
-		} catch { /* cleanup is best-effort, never block agent_end */ }
+		} catch {}
 	}
 
 	await emit({ type: "agent_end", messages: newMessages });
